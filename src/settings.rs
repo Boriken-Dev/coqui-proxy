@@ -399,42 +399,42 @@ impl Default for RelaySettings {
 }
 
 impl RelaySettings {
-    /// What these settings do that is looser than the defaults: an empty list is the strict
+    /// What these settings do that is different from the defaults: an empty list is the defaults
     /// configuration.
     #[must_use]
     pub fn non_defaults(&self) -> alloc::vec::Vec<alloc::string::String> {
-        let mut loose = alloc::vec::Vec::new();
+        let mut differing = alloc::vec::Vec::new();
         if self.max_connections > Self::DEFAULT_MAX_CONNECTIONS {
-            loose.push(alloc::format!(
+            differing.push(alloc::format!(
                 "max_connections({}): more local connections than the default {}",
                 self.max_connections,
                 Self::DEFAULT_MAX_CONNECTIONS
             ));
         }
         if self.header_timeout > Self::DEFAULT_HEADER_TIMEOUT {
-            loose.push(alloc::format!(
+            differing.push(alloc::format!(
                 "header_timeout({:?}): a client may hold a slot longer while sending a head",
                 self.header_timeout
             ));
         }
         if self.idle_timeout > Self::DEFAULT_IDLE_TIMEOUT {
-            loose.push(alloc::format!(
+            differing.push(alloc::format!(
                 "idle_timeout({:?}): an idle connection keeps its slot longer",
                 self.idle_timeout
             ));
         }
         if self.max_head_bytes > Self::DEFAULT_MAX_HEAD_BYTES {
-            loose.push(alloc::format!(
+            differing.push(alloc::format!(
                 "max_head_bytes({}): a client may make the relay buffer a longer head",
                 self.max_head_bytes
             ));
         }
         if self.shutdown_wait > Self::DEFAULT_SHUTDOWN_WAIT {
-            loose.push(alloc::format!(
+            differing.push(alloc::format!(
                 "shutdown_wait({:?}): dropping a blocking relay may block for longer",
                 self.shutdown_wait
             ));
         }
-        loose
+        differing
     }
 }

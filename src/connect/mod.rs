@@ -128,7 +128,7 @@ impl ProxyConnectorBuilder {
         self
     }
 
-    /// What the connector this builder makes does that is looser than the defaults.
+    /// What the connector this builder makes does that is different from the defaults.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
         self.connector.non_defaults()
@@ -168,21 +168,22 @@ impl ProxyConnector {
         }
     }
 
-    /// What this connector does that is looser than the defaults: an empty list is the strict
+    /// What this connector does that is different from the defaults: an empty list is the defaults
     /// configuration.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
-        let mut loose = Vec::new();
+        let mut differing = Vec::new();
         if !self.settings.failover {
-            loose.push("failover(false): only the first route of an answer is tried".to_string());
+            differing
+                .push("failover(false): only the first route of an answer is tried".to_string());
         }
         if self.negotiate.as_ref().is_some_and(Negotiate::plain_http) {
-            loose.push(
+            differing.push(
                 "Negotiate::plain_http(true): a Negotiate or NTLM login may cross plain http"
                     .to_string(),
             );
         }
-        loose
+        differing
     }
 
     /// The same connector with another failover choice and failed-proxy memory time. The memory of

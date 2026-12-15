@@ -47,7 +47,7 @@ Resolver::settings(&self) -> &ResolverSettings
 Resolver::sources(&self) -> &[Arc<dyn ProxySource>]
 Resolver::no_proxy(&self) -> &BypassRules
 Resolver::cache_len(&self) -> usize
-Resolver::non_defaults(&self) -> Vec<String>                         // what is looser than the defaults
+Resolver::non_defaults(&self) -> Vec<String>                         // what is different from the defaults
 ```
 
 A resolver is cheap to clone and shared between threads; it reads nothing until the first lookup.
@@ -368,7 +368,7 @@ system readers `XDG_CONFIG_HOME` and `HOME` (KDE's `kioslaverc`). Helper program
 
 - PAC is run only with the `pac` feature (Windows asks WinHTTP and needs none); without it a PAC
   location is `Error::MissingEngine` unless `OnMissingEngine::Direct`.
-- Anything looser than the defaults is listed by `non_defaults()`: `Negotiate::plain_http(true)`,
+- Anything different from the defaults is listed by `non_defaults()`: `Negotiate::plain_http(true)`,
   `OriginAuth::plain_http(true)`, `<-loopback>`, `OnMissingEngine::Direct`.
 - A gateway is not a tunnel: a `ProxyConnector` answers `Error::Unsupported` for it.
 - The library prints nothing, exits never, and keeps no process-wide state.

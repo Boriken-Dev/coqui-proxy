@@ -159,7 +159,7 @@ impl RelayBuilder {
         self
     }
 
-    /// What the relay this builder makes does that is looser than the defaults.
+    /// What the relay this builder makes does that is different from the defaults.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
         self.settings.non_defaults()

@@ -79,14 +79,15 @@ impl OriginAuth {
             .any(|rule| pattern_matches(&rule.pattern, &host))
     }
 
-    /// What this policy allows that is looser than the defaults; empty when strict.
+    /// What this policy allows that is different from the defaults; empty when it is the defaults.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
-        let mut loose = Vec::new();
+        let mut differing = Vec::new();
         if self.plain_http {
-            loose.push("OriginAuth::plain_http(true): a login may cross plain http".to_string());
+            differing
+                .push("OriginAuth::plain_http(true): a login may cross plain http".to_string());
         }
-        loose
+        differing
     }
 
     /// Whether a login over plain `http:` to a host that is not loopback is allowed.

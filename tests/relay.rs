@@ -426,10 +426,10 @@ async fn the_settings_that_are_not_meaningful_or_not_loopback_are_refused() {
     assert!(build(&|s| s.max_head_bytes = 100).is_err());
     assert!(build(&|_| {}).is_ok());
 
-    let mut loose = RelaySettings::default();
-    loose.max_connections *= 2;
-    loose.idle_timeout *= 2;
-    let builder = Relay::builder(Blocking::default().asynch(), direct()).settings(loose);
+    let mut differing = RelaySettings::default();
+    differing.max_connections *= 2;
+    differing.idle_timeout *= 2;
+    let builder = Relay::builder(Blocking::default().asynch(), direct()).settings(differing);
     assert_eq!(builder.non_defaults().len(), 2);
     assert!(
         Relay::builder(Blocking::default().asynch(), direct())

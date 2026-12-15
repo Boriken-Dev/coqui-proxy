@@ -440,11 +440,11 @@ fn the_settings_that_are_not_meaningful_or_not_loopback_are_refused() {
     assert!(build(&|s| s.shutdown_wait = Duration::ZERO).is_ok());
     assert!(build(&|_| {}).is_ok());
 
-    let mut loose = RelaySettings::default();
-    loose.max_connections *= 2;
-    loose.idle_timeout *= 2;
-    loose.shutdown_wait *= 2;
-    let builder = Relay::builder(ProxyConnector::default(), direct()).settings(loose);
+    let mut differing = RelaySettings::default();
+    differing.max_connections *= 2;
+    differing.idle_timeout *= 2;
+    differing.shutdown_wait *= 2;
+    let builder = Relay::builder(ProxyConnector::default(), direct()).settings(differing);
     assert_eq!(builder.non_defaults().len(), 3);
     assert!(
         Relay::builder(ProxyConnector::default(), direct())

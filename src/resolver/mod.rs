@@ -136,7 +136,7 @@ impl ResolverBuilder {
         self
     }
 
-    /// What the resolver this builder makes would do that is looser than the defaults.
+    /// What the resolver this builder makes would do that is different from the defaults.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
         non_defaults(
@@ -219,7 +219,7 @@ impl Resolver {
         Self::builder().build()
     }
 
-    /// What this resolver does that is looser than the defaults: an empty list is the strict
+    /// What this resolver does that is different from the defaults: an empty list is the defaults
     /// configuration.
     #[must_use]
     pub fn non_defaults(&self) -> Vec<String> {
@@ -493,16 +493,16 @@ impl Inner {
 }
 
 fn non_defaults(settings: &ResolverSettings, no_proxy: &BypassRules) -> Vec<String> {
-    let mut loose = Vec::new();
+    let mut differing = Vec::new();
     if settings.on_missing_engine == OnMissingEngine::Direct {
-        loose.push(
+        differing.push(
             "on_missing_engine(Direct): a PAC location nothing can run answers direct".to_string(),
         );
     }
     if no_proxy.loopback_proxied() {
-        loose.push("<-loopback>: loopback hosts are sent through the proxy".to_string());
+        differing.push("<-loopback>: loopback hosts are sent through the proxy".to_string());
     }
-    loose
+    differing
 }
 
 /// How many times each answer was handed out, to rotate it; bounded by `rotation_capacity`.

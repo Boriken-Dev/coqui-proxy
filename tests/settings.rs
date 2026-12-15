@@ -232,7 +232,7 @@ fn a_helper_program_is_ended_after_command_timeout() {
 }
 
 #[test]
-fn what_is_looser_than_the_defaults_is_listed() {
+fn what_is_different_from_the_defaults_is_listed() {
     use coqui_proxy::{
         BypassRules, Dialect, Negotiate, OnMissingEngine, OriginAuth, ProxyConnector, Resolver,
     };
