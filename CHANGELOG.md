@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `coqui-net-acl` is at revision 5dde160; wording: `non_defaults()` lists what is different from the defaults, not what is looser.
+- `coqui-net-acl` is at revision 7c06983; wording: `non_defaults()` lists what is different from the defaults, not what is looser.
 
 ### Added
 

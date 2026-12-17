@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "coqui-net-acl"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/Boriken-Dev/coqui-net-acl?rev=5dde160a0e116d6f1486f717cc44448ad3415f5b#5dde160a0e116d6f1486f717cc44448ad3415f5b"
+source = "git+https://github.com/Boriken-Dev/coqui-net-acl?rev=7c0698359da28a177a159d0f25e25ed0ae5eae7c#7c0698359da28a177a159d0f25e25ed0ae5eae7c"
 
 [[package]]
 name = "coqui-proxy"
