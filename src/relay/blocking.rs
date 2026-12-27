@@ -545,15 +545,26 @@ fn timed_out(error: &io::Error) -> bool {
     )
 }
 
+/// What is left of `limit` counted from `since`; nothing left ends the connection.
+fn time_left(limit: Duration, since: Instant) -> Result<Duration, Fault> {
+    limit
+        .checked_sub(since.elapsed())
+        .filter(|left| !left.is_zero())
+        .ok_or(Fault::Closed)
+}
+
 /// Reads one head: `parse` is asked after each read whether the bytes so far hold a whole one.
+/// `prepare` sets the time limit of each read from when the head's first byte came and when the
+/// wait for more bytes began, so a read that is made again gets only what is left.
 /// `Ok(None)` is a stream that ended, or went quiet, before its first byte.
 fn read_head<S: Read, T>(
     source: &mut Buffered<S>,
     limit: usize,
-    mut prepare: impl FnMut(&mut S, Option<Instant>) -> Result<(), Fault>,
+    mut prepare: impl FnMut(&mut S, Option<Instant>, Instant) -> Result<(), Fault>,
     parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, Fault>,
 ) -> Result<Option<T>, Fault> {
     let mut started = (!source.pending().is_empty()).then(Instant::now);
+    let mut waiting = Instant::now();
     loop {
         if !source.pending().is_empty() {
             if let Some((head, used)) = parse(source.pending())? {
@@ -567,12 +578,15 @@ fn read_head<S: Read, T>(
                 return Err(Fault::TooLarge);
             }
         }
-        prepare(&mut source.inner, started)?;
+        prepare(&mut source.inner, started, waiting)?;
         match source.fill() {
             Ok(0) => break,
             Ok(_) => {
-                started.get_or_insert_with(Instant::now);
+                waiting = Instant::now();
+                started.get_or_insert(waiting);
             }
+            // Linux does not restart a read with a timeout after a signal or a stop.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if timed_out(&error) => break,
             Err(_) => return Err(Fault::Closed),
         }
@@ -736,22 +750,24 @@ fn serve(stream: TcpStream, shared: &Shared, id: u64) {
     let mut client = Buffered::new(stream);
     let mut authenticated = false;
     loop {
-        let waiting = |socket: &mut TcpStream, started: Option<Instant>| {
+        let time_limit = |socket: &mut TcpStream, started: Option<Instant>, waiting: Instant| {
             // The wait for a first request, and a head that has begun, take the header time;
             // only the wait between authenticated requests takes the idle time.
-            let wait = match started {
-                None if authenticated => Some(settings.idle_timeout),
-                None => Some(settings.header_timeout),
-                Some(since) => settings.header_timeout.checked_sub(since.elapsed()),
+            let (limit, since) = match started {
+                None if authenticated => (settings.idle_timeout, waiting),
+                None => (settings.header_timeout, waiting),
+                Some(since) => (settings.header_timeout, since),
             };
-            match wait.filter(|wait| !wait.is_zero()) {
-                Some(wait) => socket
-                    .set_read_timeout(Some(wait))
-                    .map_err(|_| Fault::Closed),
-                None => Err(Fault::Closed),
-            }
+            socket
+                .set_read_timeout(Some(time_left(limit, since)?))
+                .map_err(|_| Fault::Closed)
         };
-        let head = match read_head(&mut client, settings.max_head_bytes, waiting, parse_request) {
+        let head = match read_head(
+            &mut client,
+            settings.max_head_bytes,
+            time_limit,
+            parse_request,
+        ) {
             Ok(Some(head)) => head,
             Ok(None) | Err(Fault::Closed) => return,
             Err(Fault::Bad) => {
@@ -1055,8 +1071,14 @@ fn relay_reply(
     settings: &RelaySettings,
 ) -> bool {
     let limit = settings.max_head_bytes;
+    let time_limit = |connection: &mut Connection, _: Option<Instant>, waiting: Instant| {
+        connection
+            .socket()
+            .set_read_timeout(Some(time_left(settings.idle_timeout, waiting)?))
+            .map_err(|_| Fault::Closed)
+    };
     let mut head = loop {
-        let head = match read_head(destination, limit, |_, _| Ok(()), parse_reply) {
+        let head = match read_head(destination, limit, time_limit, parse_reply) {
             Ok(Some(head)) => head,
             Ok(None) | Err(_) => {
                 let _ = reply(
@@ -1082,6 +1104,11 @@ fn relay_reply(
         }
         break head;
     };
+    // A read made again for the head got less than the idle time; the body takes it whole.
+    let _ = destination
+        .inner
+        .socket()
+        .set_read_timeout(Some(settings.idle_timeout));
     let body = if *method == Method::HEAD
         || head.code == StatusCode::NO_CONTENT
         || head.code == StatusCode::NOT_MODIFIED
@@ -1207,5 +1234,73 @@ fn strip_keeping_codings(headers: &mut HeaderMap) {
     strip_hop_by_hop(headers);
     for coding in codings {
         headers.append(http::header::TRANSFER_ENCODING, coding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A stream whose reads a signal interrupts: before each byte, and for good once all are
+    /// given.
+    struct Signalled {
+        bytes: Cursor<&'static [u8]>,
+        interrupt: bool,
+        made: Instant,
+    }
+
+    impl Signalled {
+        fn new(bytes: &'static [u8]) -> Self {
+            Self {
+                bytes: Cursor::new(bytes),
+                interrupt: false,
+                made: Instant::now(),
+            }
+        }
+    }
+
+    impl Read for Signalled {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            // A reader that never gives up fails the test instead of hanging it.
+            if self.made.elapsed() > Duration::from_secs(10) {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.interrupt = !self.interrupt;
+            if self.interrupt || self.bytes.position() == self.bytes.get_ref().len() as u64 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let one = buffer.len().min(1);
+            self.bytes.read(&mut buffer[..one])
+        }
+    }
+
+    #[test]
+    fn a_head_is_read_across_interrupted_calls() {
+        let mut source =
+            Buffered::new(Signalled::new(b"GET http://h/ HTTP/1.1\r\nHost: h\r\n\r\n"));
+        let head = read_head(&mut source, 1024, |_, _, _| Ok(()), parse_request);
+        assert!(matches!(head, Ok(Some(head)) if head.method == Method::GET));
+    }
+
+    #[test]
+    fn a_head_interrupted_until_the_time_is_over_ends() {
+        let limit = Duration::from_millis(50);
+        for given in [&b""[..], b"GET "] {
+            let mut source = Buffered::new(Signalled::new(given));
+            let began = Instant::now();
+            let head = read_head(
+                &mut source,
+                1024,
+                |_, _, waiting| time_left(limit, waiting).map(drop),
+                parse_request,
+            );
+            assert!(matches!(head, Err(Fault::Closed)));
+            assert!(began.elapsed() >= limit, "ended before its time");
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "outlived its time"
+            );
+        }
     }
 }

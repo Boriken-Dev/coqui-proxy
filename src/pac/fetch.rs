@@ -148,9 +148,42 @@ fn read_tls(
     let name =
         rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| pac_error("host"))?;
     let connection = rustls::ClientConnection::new(config, name).map_err(|_| pac_error("tls"))?;
-    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let socket = UntilDeadline {
+        inner: stream,
+        deadline,
+    };
+    let mut tls = rustls::StreamOwned::new(connection, socket);
     tls.write_all(request)?;
     read_all(&mut tls, deadline, settings.max_script_bytes)
+}
+
+/// The socket of an `https:` download, which reads nothing past `deadline`: rustls makes an
+/// interrupted read again by itself, without returning to [`read_all`], which checks it.
+#[cfg(feature = "tls")]
+struct UntilDeadline<S> {
+    inner: S,
+    deadline: Instant,
+}
+
+#[cfg(feature = "tls")]
+impl<S: Read> Read for UntilDeadline<S> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() > self.deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.inner.read(buffer)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: Write> Write for UntilDeadline<S> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 #[cfg(not(feature = "tls"))]
@@ -176,6 +209,7 @@ fn read_all(reader: &mut impl Read, deadline: Instant, max: usize) -> Result<Vec
             Ok(count) => data.extend_from_slice(&chunk[..count]),
             // A server that closes TLS without close_notify still delivered what it sent.
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(Error::Io(error)),
         }
         if data.len() > max.saturating_add(16 * 1024) {
@@ -250,6 +284,89 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream whose reads a signal interrupts: before each byte of a reply, or, without one,
+    /// every time.
+    struct Signalled {
+        reply: &'static [u8],
+        silent: bool,
+        interrupt: bool,
+        made: Instant,
+    }
+
+    impl Signalled {
+        fn new(reply: &'static [u8]) -> Self {
+            Self {
+                reply,
+                silent: reply.is_empty(),
+                interrupt: false,
+                made: Instant::now(),
+            }
+        }
+    }
+
+    impl Read for Signalled {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            // A reader that never gives up fails the test instead of hanging it.
+            if self.made.elapsed() > Duration::from_secs(10) {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            self.interrupt = !self.interrupt;
+            if self.interrupt || self.silent {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let one = buffer.len().min(1);
+            self.reply.read(&mut buffer[..one])
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    impl Write for Signalled {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_millis(50)
+    }
+
+    #[test]
+    fn a_download_is_read_across_interrupted_calls() {
+        let mut stream = Signalled::new(b"HTTP/1.1 200 OK\r\n\r\nscript");
+        let data = read_all(&mut stream, Instant::now() + Duration::from_secs(5), 1024);
+        assert_eq!(data.unwrap(), b"HTTP/1.1 200 OK\r\n\r\nscript");
+    }
+
+    #[test]
+    fn a_download_interrupted_until_the_deadline_ends() {
+        let deadline = soon();
+        let error = read_all(&mut Signalled::new(b""), deadline, 1024).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(Instant::now() > deadline);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_https_download_interrupted_until_the_deadline_ends() {
+        let config = crate::tls::platform_config().unwrap();
+        let name = rustls::pki_types::ServerName::try_from("pac.example").unwrap();
+        let connection = rustls::ClientConnection::new(config, name).unwrap();
+        let deadline = soon();
+        let socket = UntilDeadline {
+            inner: Signalled::new(b""),
+            deadline,
+        };
+        let error = rustls::StreamOwned::new(connection, socket)
+            .write_all(b"GET")
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(Instant::now() > deadline);
+    }
 
     #[test]
     fn a_chunked_body_is_joined() {

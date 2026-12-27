@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A read that a signal or a stop interrupts, which Linux does not restart for a socket with a time limit, is made
+  again in the `CONNECT` reply, the PAC download and the blocking relay's request and reply heads, instead of
+  failing the connection. The relay's header and idle times and the download's deadline still apply.
+
 ### Changed
 
 - `coqui-net-acl` is at revision 7c06983; wording: `non_defaults()` lists what is different from the defaults, not what is looser.

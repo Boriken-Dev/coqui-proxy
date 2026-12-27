@@ -270,6 +270,17 @@ fn race(
     })))
 }
 
+/// One read, made again when a signal or a stop interrupts it: Linux does not restart a read with a timeout, which is
+/// what `read_exact` does by itself.
+fn read_some(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
 /// Reads a reply head one byte at a time, so nothing of the tunnel behind it is consumed.
 fn read_head(
     reader: &mut impl Read,
@@ -278,7 +289,7 @@ fn read_head(
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        if reader.read(&mut byte)? == 0 {
+        if read_some(reader, &mut byte)? == 0 {
             return Err(Error::Refused(Reason::new(
                 "the proxy closed the connection",
             )));
@@ -308,7 +319,7 @@ fn drain_body(
                 let mut line = Vec::new();
                 let mut byte = [0u8; 1];
                 let size = loop {
-                    if reader.read(&mut byte)? == 0 {
+                    if read_some(reader, &mut byte)? == 0 {
                         return Err(Error::Login(Reason::new("the proxy's reply ended early")));
                     }
                     line.push(byte[0]);
@@ -340,7 +351,7 @@ fn skip(
     let mut buffer = [0u8; 4096];
     while length > 0 {
         let wanted = length.min(buffer.len());
-        let count = reader.read(&mut buffer[..wanted])?;
+        let count = read_some(reader, &mut buffer[..wanted])?;
         if count == 0 {
             return Err(Error::Login(Reason::new("the proxy's reply ended early")));
         }
@@ -384,6 +395,46 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Gives its bytes one at a time, each after an interrupted call.
+    struct Interrupted {
+        bytes: Cursor<Vec<u8>>,
+        interrupt: bool,
+    }
+
+    impl Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let one = buffer.len().min(1);
+            self.bytes.read(&mut buffer[..one])
+        }
+    }
+
+    #[test]
+    fn a_reply_is_read_across_interrupted_calls() {
+        let settings = ConnectorSettings::default();
+        let mut stream = Interrupted {
+            bytes: Cursor::new(b"HTTP/1.1 407 Proxy\r\nContent-Length: 3\r\n\r\nnoX".to_vec()),
+            interrupt: false,
+        };
+        let head = read_head(&mut stream, &settings).unwrap();
+        drain_body(&mut stream, &head, &settings).unwrap();
+        assert_eq!(stream.bytes.position(), stream.bytes.get_ref().len() as u64);
+        // A chunked body's size lines are read on their own.
+        let mut stream = Interrupted {
+            bytes: Cursor::new(
+                b"HTTP/1.1 407 Proxy\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n"
+                    .to_vec(),
+            ),
+            interrupt: false,
+        };
+        let head = read_head(&mut stream, &settings).unwrap();
+        drain_body(&mut stream, &head, &settings).unwrap();
+        assert_eq!(stream.bytes.position(), stream.bytes.get_ref().len() as u64);
     }
 
     #[test]
