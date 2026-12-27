@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `is_private(address)`: whether an address is one the internet does not route (loopback, private, link-local, a
+  carrier's shared range, unique local), also when mapped into IPv6.
 - Feature `describe`: `Acl` and `Rule` derive `coqui_builder::Describe` and `Action` derives `coqui_builder::Leaf`, in the same
   document shape as the serde text form (`default`, `[[rule]]`). A list is read with
   `toml::from_str::<Partial<Acl>>(text)?.build()`, and `coqui_builder::non_defaults(&acl)` lists what differs from the

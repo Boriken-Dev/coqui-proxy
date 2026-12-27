@@ -88,3 +88,4 @@ pub fn coqui_net_acl::RuleSetters::fingerprint(self, impl core::convert::Into<co
 pub fn coqui_net_acl::RuleSetters::log(self, bool) -> Self
 pub fn coqui_net_acl::RuleSetters::port(self, impl core::convert::Into<core::option::Option<coqui_net_acl::PortRange>>) -> Self
 pub fn coqui_net_acl::RuleSetters::source(self, impl core::convert::Into<coqui_net_acl::IpNet>) -> Self
+pub fn coqui_net_acl::is_private(core::net::ip_addr::IpAddr) -> bool

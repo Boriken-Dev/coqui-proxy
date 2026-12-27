@@ -81,6 +81,31 @@ fn normalize(address: IpAddr) -> IpAddr {
     }
 }
 
+/// Whether `address` belongs to a network the internet does not route: loopback (`127.0.0.0/8`,
+/// `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local
+/// (`169.254.0.0/16`, `fe80::/10`), shared by a carrier (`100.64.0.0/10`, which VPNs use too) or
+/// unique local (`fc00::/7`). An IPv4-mapped IPv6 address is the IPv4 address it maps.
+///
+/// Private is not trusted: whoever shares the network has such an address, and a proxy or a
+/// translated connection shows its own. Decide who may connect with an [`Acl`].
+pub fn is_private(address: IpAddr) -> bool {
+    const fn v4(a: u8, b: u8, prefix: u8) -> IpNet {
+        IpNet::V4(u32::from_be_bytes([a, b, 0, 0]), prefix)
+    }
+    const PRIVATE: [IpNet; 9] = [
+        v4(127, 0, 8),
+        v4(10, 0, 8),
+        v4(172, 16, 12),
+        v4(192, 168, 16),
+        v4(169, 254, 16),
+        v4(100, 64, 10),
+        IpNet::V6(1, 128),
+        IpNet::V6(0xfc00 << 112, 7),
+        IpNet::V6(0xfe80 << 112, 10),
+    ];
+    PRIVATE.iter().any(|network| network.contains(address))
+}
+
 impl IpNet {
     /// Whether `address` is inside this network.
     pub fn contains(&self, address: IpAddr) -> bool {

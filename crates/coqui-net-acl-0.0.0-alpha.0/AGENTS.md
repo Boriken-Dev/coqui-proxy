@@ -50,6 +50,14 @@ impl Rule { pub fn new(action: Action, source: IpNet) -> Rule; }   // no destina
 pub struct Acl { pub rules: Vec<Rule>, pub default: Action }    // Default: no rules, Deny
 ```
 
+```rust
+pub fn is_private(address: IpAddr) -> bool;
+```
+
+- `is_private` is true for an address the internet does not route: loopback, `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, link-local, a carrier's shared `100.64.0.0/10`, unique local
+  `fc00::/7`, and any of the IPv4 ones mapped into IPv6; false for `0.0.0.0` and `::`. Private is
+  not trusted: use an `Acl` to decide who may connect.
 - `IpNet::contains` is true for `Any`, and for an address of the same family whose first
   `prefix` bits equal the network's; a variant built with a prefix above the family's width
   (`IpNet::V4(bits, 40)`) matches as the full width, a single host. An IPv4-mapped IPv6 address (`::ffff:10.0.0.9`) is the IPv4
