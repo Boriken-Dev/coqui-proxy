@@ -4,8 +4,8 @@ mod support;
 
 use coqui_proxy::asynch::{self, ProxyConnector};
 use coqui_proxy::{
-    Credentials, Environment, Error, Proxy, ProxyConnector as Blocking, ProxyScheme, Resolver,
-    Route,
+    Credentials, Environment, Error, Proxy, ProxyConnector as Blocking, ProxyScheme, ProxySetting,
+    Resolver, Route,
 };
 use support::socks_server::SocksServer;
 use support::{Require, StandInOrigin, StandInProxy};
@@ -195,6 +195,13 @@ async fn connect_url_fails_over_and_remembers_the_proxy_that_failed() {
     assert!(matches!(routes.last(), Some(Route::Proxy(p)) if p.port() == dead));
 }
 
+async fn shared_error(resolver: &Resolver, url: &str) -> Error {
+    ProxyConnector::default()
+        .connect_url(resolver, url)
+        .await
+        .unwrap_err()
+}
+
 #[tokio::test]
 async fn failover_off_tries_only_the_first_route_and_the_connector_keeps_its_own_memory() {
     let origin = StandInOrigin::start("second");
@@ -209,6 +216,14 @@ async fn failover_off_tries_only_the_first_route_and_the_connector_keeps_its_own
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NoReachableProxy), "{error}");
+
+    // With no proxy among the routes, why the server itself could not be reached is said.
+    let direct = Resolver::builder().proxy(ProxySetting::Direct).build();
+    let url = format!("http://127.0.0.1:{dead}/");
+    let error = shared_error(&direct, &url).await;
+    assert!(matches!(error, Error::Io(_)), "{error}");
+    let error = Blocking::default().connect_url(&direct, &url).unwrap_err();
+    assert!(matches!(error, Error::Io(_)), "{error}");
 
     // The connector's own memory orders its attempts whichever resolver it is given.
     let shared = Blocking::default().asynch();

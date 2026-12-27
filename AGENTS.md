@@ -195,7 +195,8 @@ enum Connection { Tcp(TcpStream), Tls(Box<StreamOwned<..>>) /*tls*/ }   // Read 
 `connect_url` takes the first route that works and reports each proxy that does not
 (`Resolver::report_failure`, and the connector's own memory: a clone of a connector shares it, a proxy
 that failed is tried last for `bad_proxy_ttl`, 300 s); with `failover(false)` only the first route is
-tried. A refused login stops the search. A plain `http:` origin is
+tried. When no proxy was among the routes the error is why the server itself could not be reached, otherwise
+`NoReachableProxy`. A refused login stops the search. A plain `http:` origin is
 tunnelled too. With `tls`, an `https:` proxy is verified by the platform verifier unless
 `proxy_tls` gives a configuration.
 

@@ -121,11 +121,13 @@ impl ProxyConnector {
     /// # Errors
     ///
     /// [`Error::Parse`] for a URL without a host, [`Error::NoReachableProxy`] when every route
-    /// failed to connect, and the first non-connection failure otherwise (a refused login stops
-    /// the search).
+    /// failed to connect, why the server could not be reached (as [`ProxyConnector::connect`])
+    /// when no proxy was among them, and the first non-connection failure otherwise (a refused
+    /// login stops the search).
     pub fn connect_url(&self, resolver: &Resolver, url: &str) -> Result<Connection, Error> {
         let (host, port) = super::split_url(url)?;
         let mut last = None;
+        let mut through_proxy = false;
         for route in self.order(resolver.lookup(url)?) {
             match self.connect(&route, &host, port) {
                 Ok(connection) => return Ok(connection),
@@ -133,6 +135,7 @@ impl ProxyConnector {
                 Err(error) => {
                     tracing::debug!(%error, "a route failed");
                     if let Route::Proxy(proxy) = &route {
+                        through_proxy = true;
                         self.note_failure(proxy);
                         resolver.report_failure(proxy);
                     }
@@ -142,6 +145,7 @@ impl ProxyConnector {
         }
         Err(match last {
             Some(Error::Unsupported(reason)) => Error::Unsupported(reason),
+            Some(error) if !through_proxy => error,
             _ => Error::NoReachableProxy,
         })
     }

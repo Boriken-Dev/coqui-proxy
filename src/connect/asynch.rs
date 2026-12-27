@@ -168,6 +168,7 @@ impl ProxyConnector {
         let (host, port) = super::split_url(url)?;
         let routes = self.inner.order(lookup(resolver, url).await?);
         let mut last = None;
+        let mut through_proxy = false;
         for route in routes {
             match self.connect(&route, &host, port).await {
                 Ok(connection) => return Ok(connection),
@@ -175,6 +176,7 @@ impl ProxyConnector {
                 Err(error) => {
                     tracing::debug!(%error, "a route failed");
                     if let Route::Proxy(proxy) = &route {
+                        through_proxy = true;
                         self.inner.note_failure(proxy);
                         resolver.report_failure(proxy);
                     }
@@ -184,6 +186,7 @@ impl ProxyConnector {
         }
         Err(match last {
             Some(Error::Unsupported(reason)) => Error::Unsupported(reason),
+            Some(error) if !through_proxy => error,
             _ => Error::NoReachableProxy,
         })
     }

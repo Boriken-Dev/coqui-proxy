@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `connect_url`, blocking and asynchronous, says why the server could not be reached when no proxy was among the
+  routes, instead of `NoReachableProxy`.
 - A read that a signal or a stop interrupts, which Linux does not restart for a socket with a time limit, is made
   again in the `CONNECT` reply, the PAC download and the blocking relay's request and reply heads, instead of
   failing the connection. The relay's header and idle times and the download's deadline still apply.
