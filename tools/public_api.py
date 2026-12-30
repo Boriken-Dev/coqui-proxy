@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# From Boriken-Dev/agent-overlays, overlays/release/repo/tools/public_api.py, at commit ba18e75bf10248fe38f7d9e6508a3e508a725027.
+# From Boriken-Dev/agent-overlays, overlays/release/repo/tools/public_api.py, at commit 8fa19a97890307372bdde3670bd23ba2850f774a.
 # Copyright (c) 2026 Jose A.
 """Keeps checked-in public API snapshots equal to what cargo-public-api prints.
 

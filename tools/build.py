@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# From Boriken-Dev/agent-overlays, overlays/release/repo/tools/build.py, at commit ba18e75bf10248fe38f7d9e6508a3e508a725027.
+# From Boriken-Dev/agent-overlays, overlays/release/repo/tools/build.py, at commit 8fa19a97890307372bdde3670bd23ba2850f774a.
 # Copyright (c) 2026 Jose A.
 """One build tool for a repository: vendored crates, scans, SDK lock, offline and release builds.
 
@@ -28,6 +28,7 @@ import base64
 import collections
 import contextlib
 import fnmatch
+import functools
 import gzip
 import hashlib
 import http.server
@@ -40,6 +41,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -118,8 +120,8 @@ REQUIRED = object()
 
 
 class Key(NamedTuple):
-    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), map (string to string), strmap (a string or a map),
-    table (fixed keys) or tables (a list of tables with fixed keys)."""
+    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), `str or strs` (a string or a list of them), map
+    (string to string), strmap (a string or a map), table (fixed keys) or tables (a list of tables with fixed keys)."""
 
     kind: str
     default: Any
@@ -172,13 +174,13 @@ def default_of(key: Key) -> Any:
 
 def _check(value: Any, key: Key, path: str, errors: list[str]) -> Any:
     kind = key.kind
-    if kind == "str" and isinstance(value, str):
+    if kind in ("str", "str or strs") and isinstance(value, str):
         return value
     if kind == "int" and isinstance(value, int) and not isinstance(value, bool):
         return value
     if kind == "bool" and isinstance(value, bool):
         return value
-    if kind == "strs" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+    if kind in ("strs", "str or strs") and isinstance(value, list) and all(isinstance(v, str) for v in value):
         return list(value)
     if kind in ("map", "strmap") and isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
         return dict(value)
@@ -261,7 +263,7 @@ class Ctx:
         self.config = config
         self._cfg: Table | None = None
         self.quick = False
-        self.pubspec_lock: Path | None = None
+        self.pubspec_locks: list[Path] = []
 
     @property
     def cfg(self) -> Table:
@@ -1457,7 +1459,7 @@ SCHEMA["deps"] = Key(
                 "bin": Key("str", "", "The binary an `item` installs; empty: the row's name."),
             },
         ),
-        "checkout": Key("str", "", "Where the deps branch is checked out; the environment variables of checkout_env and BUILD_DEPS win. Empty: a detached worktree beside the repository, named REPO-deps."),
+        "checkout": Key("str", "", "Where the deps branch is checked out; the environment variables of checkout_env and BUILD_DEPS win. Empty: a worktree on the deps branch, named REPO-deps beside the main checkout."),
         "checkout_env": Key("strs", [], "Environment variables read, in order, before BUILD_DEPS: the first one that is set names the deps checkout (for a repository whose scripts already use another name)."),
         "allow": Key("strs", [], "Files a scan lets through, as GLOB:KIND (for example cdn/www.gstatic.com/flutter-canvaskit/*:wasm)."),
         "jobs": Key("int", 8, "Packages fetched at once."),
@@ -1487,11 +1489,54 @@ def short(commit: str) -> str:
     return commit[:8]
 
 
+def main_checkout(root: Path) -> Path:
+    """The main checkout of the repository when `root` is a linked worktree of it, else `root`."""
+    if not git_ok("rev-parse", "--git-dir", cwd=root):
+        return root
+    own, common, top = run_git("rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel", cwd=root).splitlines()
+    own_dir, common_dir = (root / own).resolve(), (root / common).resolve()
+    # A common directory not named .git (a submodule, a bare repository) has no main checkout to go by.
+    if own_dir == common_dir or common_dir.name != ".git" or Path(top).resolve() != root.resolve():
+        return root
+    return common_dir.parent
+
+
+def default_deps(root: Path) -> Path:
+    main = main_checkout(root)
+    return main.with_name(main.name + "-deps")
+
+
+def branch_worktree(root: Path, branch: str) -> Path | None:
+    """The worktree that has `branch` checked out."""
+    path = None
+    for line in run_git("worktree", "list", "--porcelain", cwd=root).splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.removeprefix("worktree "))
+        elif line == f"branch refs/heads/{branch}" and path and path.is_dir():
+            return path
+    return None
+
+
+def track_branch(root: Path, branch: str) -> None:
+    """A local `branch` tracking origin's: made or fast-forwarded, and left as it is when it has commits of its own."""
+    remote = f"refs/remotes/origin/{branch}"
+    if not git_ok("rev-parse", "--verify", "-q", remote, cwd=root):
+        return
+    if not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=root):
+        run_git("branch", "--no-track", branch, remote, cwd=root)
+    elif git_ok("merge-base", "--is-ancestor", f"refs/heads/{branch}", remote, cwd=root):
+        run_git("branch", "-f", branch, remote, cwd=root)
+    if not git_ok("config", "--get", f"branch.{branch}.merge", cwd=root):
+        # A clone whose refspec does not cover the branch cannot track it; the branch serves without.
+        git_ok("branch", f"--set-upstream-to=origin/{branch}", branch, cwd=root)
+
+
 def find_deps(ctx: Ctx, given: Path | None = None) -> Path:
     """The deps checkout: --deps, the `[deps] checkout_env` variables, $BUILD_DEPS, `[deps] checkout`, else a worktree beside the repository.
 
-    The worktree is added detached at origin/deps (or deps) when missing, and moved to that
-    branch's tip when it is detached; one on a branch is its owner's and is left alone.
+    That worktree is REPO-deps beside the main checkout. When it is missing, the worktree that has
+    the deps branch is used, else REPO-deps is added on a local deps branch. A checkout on that branch
+    is fast-forwarded to origin's; a detached one is moved to origin/deps (or deps).
     """
     if given is not None:
         return given.resolve()
@@ -1505,12 +1550,19 @@ def find_deps(ctx: Ctx, given: Path | None = None) -> Path:
     ref = next((r for r in (f"origin/{cfg.branch}", cfg.branch) if git_ok("rev-parse", "--verify", "-q", r, cwd=ctx.root)), None)
     if ref is None:
         raise Problem(f"no deps checkout: pass --deps, set BUILD_DEPS or [deps] checkout, or fetch the branch (git fetch origin {cfg.branch})")
-    path = ctx.root.with_name(ctx.root.name + "-deps")
-    if path.is_dir():
-        if not git_ok("symbolic-ref", "-q", "HEAD", cwd=path):
-            run_git("checkout", "-q", "--detach", ref, cwd=path)
-    else:
-        run_git("worktree", "add", "--detach", str(path), ref, cwd=ctx.root)
+    path = default_deps(ctx.root)
+    if not path.is_dir():
+        held = branch_worktree(ctx.root, cfg.branch)
+        if held is None:
+            track_branch(ctx.root, cfg.branch)
+            run_git("worktree", "add", str(path), cfg.branch, cwd=ctx.root)
+            return path
+        path = held
+    if not git_ok("symbolic-ref", "-q", "HEAD", cwd=path):
+        run_git("checkout", "-q", "--detach", ref, cwd=path)
+    elif run_git("symbolic-ref", "HEAD", cwd=path) == f"refs/heads/{cfg.branch}":
+        # git keeps local commits and changes: a merge that would lose them does not happen.
+        git_ok("merge", "-q", "--ff-only", f"refs/remotes/origin/{cfg.branch}", cwd=path)
     return path
 
 
@@ -1546,27 +1598,85 @@ class DirView:
 
 
 class RefView:
-    """A commit of the repository, for the same checks."""
+    """A commit of the repository, for the same checks: one git lists it and one answers every read, because a
+    process per file costs minutes on a branch of thousands. A context manager; closing it ends the reader."""
 
     def __init__(self, root: Path, commit: str) -> None:
         self.root, self.commit = root, commit
         self.label = f"deps at {commit[:12]}"
+        self._reader: subprocess.Popen[bytes] | None = None
+
+    def __enter__(self) -> RefView:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        reader, self._reader = self._reader, None
+        if reader:
+            reader.kill()
+            reader.wait()
+            reader.stdin.close()
+            reader.stdout.close()
+
+    @functools.cached_property
+    def _entries(self) -> dict[str, tuple[str, str]]:
+        """{path: (kind, object id)} of the commit's folders and files."""
+        done = subprocess.run(
+            ["git", "-C", str(self.root), "ls-tree", "-r", "-t", "-z", "--full-tree", self.commit], capture_output=True
+        )
+        if done.returncode != 0:
+            raise Problem(f"commit {self.commit} is not in {self.root}")
+        entries = {}
+        for entry in done.stdout.split(b"\0"):
+            if entry:
+                meta, _, raw = entry.partition(b"\t")
+                _, kind, sha = meta.decode().split()
+                entries[raw.decode("utf-8", "surrogateescape")] = (kind, sha)
+        return entries
+
+    def _pieces(self, rel: str) -> Iterator[bytes] | None:
+        """A file's bytes in pieces, to be read to the end before the next file; None when it is not there."""
+        kind, sha = self._entries.get(rel.rstrip("/"), ("", ""))
+        if kind != "blob":
+            return None
+        if self._reader is None:
+            self._reader = subprocess.Popen(
+                ["git", "-C", str(self.root), "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+        self._reader.stdin.write(sha.encode() + b"\n")
+        self._reader.stdin.flush()
+        header = self._reader.stdout.readline().split()
+        if len(header) != 3:
+            raise Problem(f"{rel}: object {sha} of commit {self.commit} is not in {self.root}")
+        return self._body(self._reader, rel, int(header[2]))
+
+    def _body(self, reader: subprocess.Popen[bytes], rel: str, left: int) -> Iterator[bytes]:
+        while left:
+            piece = reader.stdout.read(min(left, 1 << 20))
+            if not piece:
+                raise Problem(f"{rel}: git stopped while reading it from commit {self.commit}")
+            left -= len(piece)
+            yield piece
+        reader.stdout.read(1)
 
     def exists(self, rel: str) -> bool:
-        return git_ok("cat-file", "-e", f"{self.commit}:{rel}", cwd=self.root)
+        return self._entries.get(rel.rstrip("/"), ("", ""))[0] in ("blob", "tree")
 
     def read(self, rel: str) -> bytes | None:
-        done = subprocess.run(["git", "-C", str(self.root), "show", f"{self.commit}:{rel}"], capture_output=True)
-        return done.stdout if done.returncode == 0 else None
+        pieces = self._pieces(rel)
+        return None if pieces is None else b"".join(pieces)
 
     def digest(self, rel: str) -> str | None:
-        body = self.read(rel)
-        return None if body is None else sha256(body)
+        pieces = self._pieces(rel)
+        if pieces is None:
+            return None
+        whole = hashlib.sha256()
+        for piece in pieces:
+            whole.update(piece)
+        return whole.hexdigest()
 
     def files(self, rel: str) -> list[str]:
-        done = subprocess.run(["git", "-C", str(self.root), "ls-tree", "-r", "--name-only", "-z", self.commit, "--", rel], capture_output=True)
-        names = done.stdout.decode("utf-8", "surrogateescape").split("\0") if done.returncode == 0 else []
-        return sorted(n.removeprefix(rel.rstrip("/") + "/") for n in names if n)
+        base = rel.rstrip("/") + "/"
+        return sorted(n.removeprefix(base) for n, (kind, _) in self._entries.items() if kind != "tree" and n.startswith(base))
 
 
 # Extra coverage checks and sync steps, added by the sections below (pub, CDN).
@@ -1897,19 +2007,19 @@ def ref_coverage(
     if scan is None:
         return [f"deps at {commit[:12]} is not here: git fetch --depth 1 origin {commit}"], [], {}
     label = f"deps at {commit[:12]}"
-    view = RefView(ctx.root, commit)
     notes: list[str] = []
-    covered, locks = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, notes)
-    found = [f"{label}: {line}" for line in covered]
-    found += [f"{label}: {line}; the branch holds no such file" for line in scan.flagged]
-    more, more_notes = manifest_problems(view.read(MANIFEST), ctx, locks, vendors)
-    found += [f"{label}: {line}" for line in more]
-    notes += more_notes
-    primary = locks[vendors[0].folder][0] if vendors[0].folder in locks else Lock([], {}, {})
-    for check in DEPS_CHECKS:
-        extra, extra_notes = check(ctx, view, primary)
-        found += [f"{label}: {line}" for line in extra]
-        notes += extra_notes
+    with RefView(ctx.root, commit) as view:
+        covered, locks = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, notes)
+        found = [f"{label}: {line}" for line in covered]
+        found += [f"{label}: {line}; the branch holds no such file" for line in scan.flagged]
+        more, more_notes = manifest_problems(view.read(MANIFEST), ctx, locks, vendors)
+        found += [f"{label}: {line}" for line in more]
+        notes += more_notes
+        primary = locks[vendors[0].folder][0] if vendors[0].folder in locks else Lock([], {}, {})
+        for check in DEPS_CHECKS:
+            extra, extra_notes = check(ctx, view, primary)
+            found += [f"{label}: {line}" for line in extra]
+            notes += extra_notes
     return found, notes, locks
 
 
@@ -1945,7 +2055,7 @@ def dir_problems(ctx: Ctx, deps: Path, overrides: dict[str, Path] | None, deep: 
 
 
 def prepare(ctx: Ctx, args: argparse.Namespace) -> None:
-    ctx.pubspec_lock = getattr(args, "pubspec_lock", None)
+    ctx.pubspec_locks = list(getattr(args, "pubspec_lock", None) or [])
     ctx.quick = bool(getattr(args, "quick", False))
 
 
@@ -2071,7 +2181,8 @@ def deps_refresh(ctx: Ctx, args: argparse.Namespace) -> int:
         pinned = pin_row(text, cfg.pin.item)[2]
         scan = scan_ref(ctx.root, pinned, Allow(cfg.allow), folders) if has_commit(ctx.root, pinned) else None
         if not committed and scan is not None and not scan.flagged:
-            held, _ = vendor_problems(ctx, RefView(ctx.root, pinned), lambda folder: scan.trees[folder], overrides, True, vendors, [])
+            with RefView(ctx.root, pinned) as view:
+                held, _ = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, [])
             if not held:
                 print(f"current: deps {pinned} covers {covers}")
                 return 0
@@ -2123,7 +2234,7 @@ as text.
 
 def deps_init(ctx: Ctx, args: argparse.Namespace) -> int:
     cfg = ctx.cfg.deps
-    path = (args.path or ctx.root.with_name(ctx.root.name + "-deps")).resolve()
+    path = (args.path or default_deps(ctx.root)).resolve()
     if path.exists() and any(path.iterdir()):
         raise Problem(f"{path} exists and is not empty")
     if any(git_ok("rev-parse", "--verify", "-q", f"{prefix}{cfg.branch}", cwd=ctx.root) for prefix in ("", "origin/")):
@@ -2140,6 +2251,412 @@ def deps_init(ctx: Ctx, args: argparse.Namespace) -> int:
     run_git("add", "--", "README.md", ".gitattributes", cwd=path)
     run_git("commit", "-q", "-m", "chore: README and attributes for the deps branch", cwd=path)
     print(f"made branch {cfg.branch} in {path}")
+    return 0
+
+
+# --- a part of a workspace, with only the crates it needs ---------------------------------------------
+
+# Everything `deps subset` adds to DIR besides the workspace's own files.
+SUBSET_DIR = ".subset"
+SUBSET_MARKER = f"{SUBSET_DIR}/files.json"
+SUBSET_BY = "tools/build.py deps subset"
+# The package of the side workspace, which depends on the chosen members by path.
+SUBSET_ROOT = "build-subset-root"
+
+
+def cargo_metadata(cwd: Path, *args: str, config: Path | None = None) -> dict:
+    command = ["cargo", "metadata", "--format-version", "1", "--offline", "--manifest-path", str(cwd / "Cargo.toml"), *args]
+    try:
+        done = subprocess.run(with_cargo_config(command, config) if config else command, cwd=cwd, capture_output=True)
+    except FileNotFoundError as error:
+        raise Problem("cargo is not installed") from error
+    if done.returncode != 0:
+        raise Problem(f"cargo metadata: {done.stderr.decode('utf-8', 'replace').strip()}")
+    return json.loads(done.stdout)
+
+
+def read_toml(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise Problem(f"{path}: {error}") from error
+
+
+def subset_features(members: dict[str, dict], packages: list[str], features: list[str]) -> dict[str, list[str]]:
+    """Each chosen package's share of `--features`: `PACKAGE/FEATURE` its own, a bare name every package that has it."""
+    chosen: dict[str, list[str]] = {name: [] for name in packages}
+    for item in [part for text in features for part in re.split(r"[\s,]+", text) if part]:
+        owner, slash, feature = item.rpartition("/")
+        if slash and owner not in chosen:
+            raise Problem(f"--features {item}: {owner} is not one of the named packages")
+        owners = [name for name in ([owner] if slash else packages) if feature in members[name]["features"]]
+        if not owners:
+            raise Problem(f"--features {item}: no named package has the feature {feature}")
+        for name in owners:
+            if feature not in chosen[name]:
+                chosen[name].append(feature)
+    return chosen
+
+
+def subset_resolver(manifest: dict) -> str:
+    """The resolver the workspace of this root manifest builds with, written or implied by its edition."""
+    workspace = manifest.get("workspace", {})
+    package = manifest.get("package", {})
+    if "resolver" in workspace or "resolver" in package:
+        return workspace.get("resolver", package.get("resolver"))
+    edition = package.get("edition", "2015")
+    if isinstance(edition, dict):
+        edition = workspace.get("package", {}).get("edition", "2015")
+    return {"2021": "2", "2024": "3"}.get(edition, "1")
+
+
+def override_used(name: str, spec: Any, locked: list[dict]) -> bool:
+    """Whether a lock takes a package from this [patch] or [replace] entry."""
+    spec = spec if isinstance(spec, dict) else {}
+    package = spec.get("package") or name.rsplit("#", 1)[-1].split(":")[0]
+    plain = lambda url: url.removeprefix("git+").split("#")[0].split("?")[0].rstrip("/").removesuffix(".git")
+    for entry in locked:
+        source = entry.get("source")
+        if entry["name"] != package:
+            continue
+        if "path" in spec:
+            if source is None:
+                return True
+        elif "git" not in spec or (source and source.startswith("git+") and plain(source) == plain(spec["git"])):
+            return True
+    return False
+
+
+def subset_overrides(manifest: dict, workspace: Path, keep: Callable[[str, Any], bool], place: Callable[[Path], str]) -> dict:
+    """The [patch] and [replace] entries `keep` takes, each `path` rewritten by `place`."""
+
+    def entries(table: dict) -> dict:
+        found = {}
+        for name, spec in table.items():
+            if keep(name, spec):
+                moved = isinstance(spec, dict) and "path" in spec
+                found[name] = {**spec, "path": place((workspace / spec["path"]).resolve())} if moved else spec
+        return found
+
+    patch = {source: entries(table) for source, table in manifest.get("patch", {}).items()}
+    result = {"patch": {s: t for s, t in patch.items() if t}, "replace": entries(manifest.get("replace", {}))}
+    return {key: table for key, table in result.items() if table}
+
+
+def write_toml(path: Path, document: dict) -> None:
+    lines = [f"# Written by {SUBSET_BY}."]
+    toml_table(document, [], lines)
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def is_link(path: str | Path) -> bool:
+    """A symbolic link or, on Windows, a junction or other reparse point."""
+    info = os.lstat(path)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def subset_foreign(out: Path, ours: dict[str, str | None], below: str = "") -> Iterator[str]:
+    """The paths below `out` that are not the files `ours` records, as written. Cargo's target directories are cargo's."""
+    for entry in sorted(os.scandir(out / below), key=lambda e: e.name):
+        rel = below + entry.name
+        if is_link(entry.path):
+            yield rel
+        elif entry.is_dir():
+            if not (entry.name == "target" and os.path.isfile(os.path.join(entry.path, "CACHEDIR.TAG"))):
+                yield from subset_foreign(out, ours, rel + "/")
+        elif rel != SUBSET_MARKER:
+            # Cargo rewrites a lock file when it is run without --locked.
+            if rel not in ours or (ours[rel] and entry.name != "Cargo.lock" and sha256(Path(entry.path).read_bytes()) != ours[rel]):
+                yield rel
+
+
+def subset_previous(out: Path) -> dict[str, str | None]:
+    """The files an earlier run wrote in `out`; a Problem unless `out` is free or holds exactly those."""
+    if out.exists() and not out.is_dir():
+        raise Problem(f"{out} is not a directory")
+    if not out.is_dir() or not any(out.iterdir()):
+        return {}
+    try:
+        data = json.loads((out / SUBSET_MARKER).read_bytes())
+        files = dict(data["files"]) if data["by"] == SUBSET_BY else None
+    except (OSError, ValueError, KeyError, TypeError):
+        files = None
+    if files is None or any(out not in (out / rel).resolve().parents for rel in files):
+        raise Problem(f"{out} holds files this command did not write (no {SUBSET_MARKER} of its own); it was left alone")
+    foreign = list(subset_foreign(out, files))
+    if foreign:
+        raise Problem(
+            f"{out} holds files this command did not write, or that were changed since: {', '.join(foreign[:3])} "
+            f"({len(foreign)} in all); it was left alone"
+        )
+    return files
+
+
+def subset_publish(stage: Path, out: Path, previous: dict[str, str | None]) -> None:
+    """Replaces what an earlier run wrote in `out` by the files of `stage`, file by file."""
+    emptied: set[Path] = set()
+    for rel in previous:
+        (out / rel).unlink(missing_ok=True)
+        emptied.update(p for p in (out / rel).parents if out in p.parents)
+    for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    files = {p.relative_to(stage).as_posix(): p for p in sorted(stage.rglob("*")) if p.is_file()}
+    marker = out / SUBSET_MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    # Listed before they are written, without hashes, so a run that stops half way can be repeated.
+    marker.write_bytes(json.dumps({"by": SUBSET_BY, "files": dict.fromkeys(files)}).encode("utf-8"))
+    written = {}
+    for rel, path in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, out / rel)
+        os.chmod(out / rel, os.stat(out / rel).st_mode | stat.S_IWUSR)
+        written[rel] = sha256(path.read_bytes())
+    marker.write_bytes(json.dumps({"by": SUBSET_BY, "files": written}, indent=1).encode("utf-8"))
+
+
+def subset_copy(root: Path, workspace: Path, listing: dict, packages: list[str], manifest: dict, into: Path) -> list[Path]:
+    """Copies the repository's tracked files below `into`, without the folders of members nothing chosen reaches.
+
+    Returns the folders of the members the side workspace lists: the chosen ones and those they depend on by path. A
+    member's folder that a kept source or manifest names is copied too.
+    """
+    by_dir = {Path(p["manifest_path"]).parent.resolve(): p for p in listing["packages"]}
+
+    def reach(seeds: list[Path]) -> set[Path]:
+        seen: set[Path] = set()
+        pending = list(seeds)
+        while pending:
+            folder = pending.pop()
+            if folder in seen:
+                continue
+            if folder != root and root not in folder.parents:
+                raise Problem(f"{folder} is outside the repository, and --dev copies only what the repository tracks")
+            seen.add(folder)
+            pending += [Path(d["path"]).resolve() for d in by_dir.get(folder, {}).get("dependencies", []) if d.get("path")]
+        return seen
+
+    members = reach([d for d, p in by_dir.items() if p["name"] in packages])
+    overrides = [*manifest.get("patch", {}).values(), manifest.get("replace", {})]
+    patched = [(workspace / s["path"]).resolve() for t in overrides for s in t.values() if isinstance(s, dict) and "path" in s]
+    kept = members | reach([p for p in patched if p == root or root in p.parents])
+    left_out = [d for d in by_dir if d not in (root, workspace) and not any(k == d or d in k.parents for k in kept)]
+    listed = run_git("ls-files", "-z", "--recurse-submodules", cwd=root, binary=True).split(b"\0")
+    tracked = [name.decode("utf-8", "surrogateescape") for name in listed if name]
+
+    def below(rel: str, folders: Any) -> bool:
+        return any(folder in (root / rel).parents for folder in folders)
+
+    named = [
+        (root / rel).read_bytes()
+        for rel in tracked
+        if (rel.endswith(".rs") or rel.endswith("Cargo.toml")) and below(rel, kept) and not below(rel, left_out) and (root / rel).is_file()
+    ]
+    for folder in list(left_out):
+        name = re.escape(folder.name.encode())
+        # The folder as part of a path: "../NAME", ".../NAME/..." or "NAME/...".
+        mention = re.compile(rb"/" + name + rb"""(?=[/"])|\"""" + name + rb"/")
+        if any(mention.search(body) for body in named):
+            left_out.remove(folder)
+    for rel in tracked:
+        source = root / rel
+        if below(rel, left_out):
+            continue
+        # A link to a folder is one entry to git; the copy holds its files, not a link.
+        for path in sorted(source.rglob("*")) if source.is_dir() else [source]:
+            if path.is_file():
+                target = into / path.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(path, target)
+    return sorted(d for d in members if d in by_dir)
+
+
+def subset_workspace(
+    root: Path, packages: list[str], out: Path, *, features: list[str] | None = None, no_default_features: bool = False,
+    targets: list[str] | None = None, dev: bool = False, deps: Path | None = None, vendor: str | None = None,
+    cargo_lock: Path | None = None, config: Path | None = None,
+) -> dict:
+    """Writes to `out` what builds some members of a repository's workspace with no network (`deps subset`).
+
+    Takes the repository `root`; the member `packages`; `out`, a directory outside the repository that is empty or
+    was written by this function; `features` (`NAME` or `PACKAGE/NAME`) and `no_default_features`; `targets`, the
+    triples the build line names (none: the machine's own); `dev`, to take dev-dependencies too, which makes `out` a
+    copy of the tracked files instead of path references; `deps`, `vendor`, `cargo_lock` and `config`, as `--deps`,
+    `--vendor`, `--cargo-lock` and `--config`.
+
+    Returns a dict: `out`; `cwd`, the directory to build in; `command`, the cargo argument list to run there;
+    `config`, the cargo config that replaces every source; `packages`; `crates` and `git_sources`, how many the
+    mirror holds; `targets`; `dev`. Raises Problem (or Usage for an unknown vendor) and then `out` is as it was.
+    The repository's own files are only read.
+    """
+    ctx = Ctx(Path(root).resolve(), Path(config).resolve() if config else None)
+    root, out = ctx.root, Path(out).resolve()
+    chosen = chosen_vendors(ctx, argparse.Namespace(vendor=vendor), False)[0]
+    if chosen.item:
+        raise Problem(f"--vendor {chosen.folder} is the lock of the {chosen.item} crate, not of a workspace here")
+    lock_path = Path(cargo_lock).resolve() if cargo_lock else root / chosen.lock
+    workspace = (root / chosen.lock).parent.resolve()
+    deps_dir = find_deps(ctx, Path(deps) if deps else None).resolve()
+    for held in (root, main_checkout(root).resolve(), deps_dir):
+        if out == held or held in out.parents:
+            raise Problem(f"{out} is inside the repository ({held}); --out names a directory outside it")
+    previous = subset_previous(out)
+
+    listing = cargo_metadata(workspace, "--no-deps")
+    members = {p["name"]: p for p in listing["packages"]}
+    packages = list(dict.fromkeys(packages))
+    for name in packages:
+        if name not in members:
+            raise Problem(f"{name} is not a member of the workspace; its members are {', '.join(sorted(members))}")
+    wanted = subset_features(members, packages, features or [])
+    manifest = read_toml(workspace / "Cargo.toml")
+    resolver = subset_resolver(manifest)
+    whole = read_toml(lock_path).get("package", [])
+    full = read_lock(lock_path)
+    mirror = deps_dir / chosen.folder
+
+    def lacking() -> list[str]:
+        missing = [line for line in problems(full, read_dir(mirror, False), False, chosen.folder) if ": missing," in line]
+        return ["of the whole lock, the mirror lacks:", *missing] if missing else []
+
+    def present(name: str, spec: Any) -> bool:
+        """Before cargo has said what is reached: a git override the mirror cannot serve would stop it."""
+        if not override_used(name, spec, whole):
+            return False
+        if not (isinstance(spec, dict) and "git" in spec):
+            return True
+        return any(override_used(name, spec, [p]) and (mirror / f"{p['name']}-{p['version']}").is_dir() for p in whole)
+
+    with tempfile.TemporaryDirectory(prefix="build-subset-") as scratch:
+        stage = Path(scratch).resolve() / "out"
+        stage.mkdir()
+        own_configs: list[Path] = []
+        if dev:
+            listed = subset_copy(root, workspace, listing, packages, manifest, stage)
+            side = stage / workspace.relative_to(root)
+
+            def place(path: Path) -> str:
+                inside = path == root or root in path.parents
+                return Path(os.path.relpath(path, workspace)).as_posix() if inside else path.as_posix()
+
+            def document(keep: Callable[[str, Any], bool]) -> dict:
+                # A root package nothing reaches is not a member of the copy.
+                own = manifest if workspace in listed else {k: manifest[k] for k in ("cargo-features", "profile") if k in manifest}
+                table = {k: v for k, v in manifest.get("workspace", {}).items() if k != "default-members"}
+                table["members"] = [Path(os.path.relpath(d, workspace)).as_posix() for d in listed if d != workspace]
+                table["resolver"] = resolver
+                rest = {k: v for k, v in own.items() if k not in ("patch", "replace", "workspace")}
+                return {**rest, "workspace": table, **subset_overrides(manifest, workspace, keep, place)}
+
+        else:
+            side = stage
+            (stage / SUBSET_DIR).mkdir()
+            (stage / SUBSET_DIR / "root.rs").write_bytes(b"")
+            dependencies = {}
+            for name in packages:
+                entry: dict = {"path": Path(members[name]["manifest_path"]).parent.as_posix()}
+                if no_default_features:
+                    entry["default-features"] = False
+                if wanted[name]:
+                    entry["features"] = wanted[name]
+                dependencies[name] = entry
+            # The repository's own cargo settings and toolchain pin, which cargo would not find from `out`.
+            upward = [workspace, *(p for p in workspace.parents if p == root or root in p.parents)]
+            for folder in reversed(upward):
+                for name in (".cargo/config", ".cargo/config.toml"):
+                    found = folder / name
+                    if found.is_file() and not found.read_text(encoding="utf-8").startswith(CONFIG_MARK):
+                        own_configs.append(found)
+            for name in ("rust-toolchain", "rust-toolchain.toml"):
+                pin = next((folder / name for folder in upward if (folder / name).is_file()), None)
+                if pin:
+                    shutil.copy(pin, stage / name)
+
+            def document(keep: Callable[[str, Any], bool]) -> dict:
+                head = {k: manifest[k] for k in ("cargo-features", "profile") if k in manifest}
+                return {
+                    **head,
+                    "package": {"name": SUBSET_ROOT, "version": "0.0.0", "edition": "2021", "publish": False},
+                    "lib": {"path": f"{SUBSET_DIR}/root.rs"},
+                    "dependencies": dependencies,
+                    "workspace": {"resolver": resolver},
+                    **subset_overrides(manifest, workspace, keep, lambda path: path.as_posix()),
+                }
+
+        # cargo trims the lock itself, from the mirror alone, so no other version can come in.
+        resolving = Path(scratch) / "resolve.toml"
+        resolving.write_bytes(config_text(ctx, full, mirror).encode("utf-8"))
+        (side / "Cargo.lock").write_bytes(lock_path.read_bytes())
+
+        def trim(keep: Callable[[str, Any], bool]) -> list[dict]:
+            write_toml(side / "Cargo.toml", document(keep))
+            try:
+                cargo_metadata(side, config=resolving)
+            except Problem as error:
+                raise Problem("\n".join([f"the subset does not resolve from {mirror}:", str(error), *lacking()])) from error
+            return read_toml(side / "Cargo.lock").get("package", [])
+
+        locked = trim(present)
+        # An override nothing reached takes from would still make cargo load its source.
+        overrides = [*manifest.get("patch", {}).values(), manifest.get("replace", {})]
+        entries = [(name, spec) for table in overrides for name, spec in table.items()]
+        if any(present(name, spec) and not override_used(name, spec, locked) for name, spec in entries):
+            used = locked
+            locked = trim(lambda name, spec: override_used(name, spec, used))
+        identity = lambda p: (p["name"], p["version"], p.get("source"), p.get("checksum"))
+        known = {identity(p) for p in whole}
+        strays = [f"{p['name']} {p['version']}" for p in locked if p["name"] != SUBSET_ROOT and identity(p) not in known]
+        if strays:
+            raise Problem("\n".join([f"{lock_path.name} does not lock {', '.join(strays)} as the subset needs it", *lacking()]))
+
+        trimmed = read_lock(side / "Cargo.lock")
+        vendored_to = stage / SUBSET_DIR / "crates"
+        vendored_to.mkdir(parents=True, exist_ok=True)
+        for name in wanted_packages(trimmed):
+            if (mirror / name).is_dir():
+                shutil.copytree(mirror / name, vendored_to / name)
+        found = problems(trimmed, read_dir(vendored_to, True, Allow(ctx.cfg.deps.allow)), True, chosen.folder)
+        if found:
+            raise Problem("\n".join(found))
+        # A relative directory is read from the parent of the config's folder, so `out` can be moved.
+        (stage / SUBSET_DIR / "config.toml").write_bytes(config_text(ctx, trimmed, Path(SUBSET_DIR) / "crates").encode("utf-8"))
+        subset_publish(stage, out, previous)
+
+    cwd = out / workspace.relative_to(root) if dev else out
+    command = ["cargo", "build", "--locked", "--offline"]
+    asked = no_default_features or any(wanted.values())
+    # Cargo takes features for a package outside the workspace only through a member that depends on it.
+    for name in [SUBSET_ROOT] * (asked and not dev) + packages:
+        command += ["-p", name]
+    if no_default_features:
+        command.append("--no-default-features")
+    # One flag for each: PowerShell splits a comma list into arguments.
+    for name, enabled in wanted.items():
+        command += [word for feature in enabled for word in ("--features", f"{name}/{feature}")]
+    for target in targets or []:
+        command += ["--target", target]
+    ours = out / SUBSET_DIR / "config.toml"
+    # Ours is read last and wins. Forward slashes, so that any shell takes the line.
+    configs = [*(c.as_posix() for c in own_configs), Path(os.path.relpath(ours, cwd)).as_posix()]
+    command[1:1] = [word for c in configs for word in ("--config", c)]
+    return {
+        "out": str(out), "cwd": str(cwd), "command": command, "config": str(ours), "packages": packages,
+        "crates": len(trimmed.crates), "git_sources": len(trimmed.repos), "targets": list(targets or []), "dev": dev,
+    }
+
+
+def deps_subset(ctx: Ctx, args: argparse.Namespace) -> int:
+    info = subset_workspace(
+        ctx.root, args.packages, args.out, features=args.features, no_default_features=args.no_default_features,
+        targets=args.target, dev=args.dev, deps=args.deps, vendor=args.vendor, cargo_lock=args.cargo_lock, config=ctx.config,
+    )
+    print(f"ok: {info['out']}: {info['crates']} crates and {info['git_sources']} git repositories for {', '.join(info['packages'])}")
+    print("the mirror holds every crate of the trimmed Cargo.lock, so it serves every target")
+    if info["dev"]:
+        print(f"{info['out']} is a copy of the repository's tracked files: make it again after a source change")
+    line = subprocess.list2cmdline(info["command"]) if IS_WINDOWS else shlex.join(info["command"])
+    print(f"to build, in {info['cwd']}:")
+    print(f"  {line}")
     return 0
 
 
@@ -2275,7 +2792,7 @@ def add_deps(sub: argparse._SubParsersAction) -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--cargo-lock", type=Path, metavar="FILE", help="read this Cargo.lock instead of the repository's")
     common.add_argument("--deps", type=Path, metavar="DIR", help="the deps checkout (default: `deps path`)")
-    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", help="read this pubspec.lock instead of [deps.pub] lock")
+    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", action="append", help="read this pubspec.lock instead of [deps.pub] lock (repeatable)")
     only = argparse.ArgumentParser(add_help=False)
     only.add_argument("--vendor", metavar="FOLDER", help="only this [[deps.vendor]] folder (default: every vendor; `use` takes the first); --cargo-lock then replaces its lock")
     pub_cache = argparse.ArgumentParser(add_help=False)
@@ -2292,16 +2809,24 @@ def add_deps(sub: argparse._SubParsersAction) -> None:
     use.add_argument("--json", action="store_true", help="print the result as JSON")
     use.add_argument("--full", action="store_true", help="re-hash every file first (default: package metadata only)")
     use.set_defaults(run=deps_use)
+    subset = commands.add_parser("subset", parents=[common, only], help="write, outside the repository, what builds some workspace members with no network")
+    subset.add_argument("packages", nargs="+", metavar="PKG", help="a workspace member")
+    subset.add_argument("--out", type=Path, required=True, metavar="DIR", help="where to write it: empty, or written by this command")
+    subset.add_argument("--features", action="append", default=[], metavar="FEATURES", help="as cargo takes them: NAME or PKG/NAME (repeatable)")
+    subset.add_argument("--no-default-features", action="store_true", help="without the named packages' default features")
+    subset.add_argument("--target", action="append", default=[], metavar="TRIPLE", help="a target the build line names (repeatable; default: this machine's)")
+    subset.add_argument("--dev", action="store_true", help="with dev-dependencies: DIR is then a copy of the tracked files, where `cargo test` runs")
+    subset.set_defaults(run=deps_subset)
     refresh = commands.add_parser("refresh", parents=[common, pub_cache], help="sync, commit on the deps branch, repin, then pin the commit on main")
     refresh.set_defaults(run=deps_refresh)
-    where = commands.add_parser("path", parents=[common], help="print the deps checkout, adding the worktree when it is missing")
+    where = commands.add_parser("path", parents=[common], help="print the deps checkout; when missing, reuse or add a worktree on the deps branch")
     where.set_defaults(run=deps_path)
     pinning = commands.add_parser("tree-pin", help="point a [[deps.tree]] pin file at a commit: fetch it and write its commit and every file's SHA-256")
     pinning.add_argument("name", help="the [[deps.tree]] name")
     pinning.add_argument("commit", help="a 40-hex commit of the tree's repository (a branch would float)")
     pinning.set_defaults(run=deps_tree_pin)
     init = commands.add_parser("init", help="make the orphan deps branch in a new worktree")
-    init.add_argument("--path", type=Path, metavar="DIR", help="the worktree (default: REPO-deps beside the repository)")
+    init.add_argument("--path", type=Path, metavar="DIR", help="the worktree (default: REPO-deps beside the main checkout)")
     init.set_defaults(run=deps_init)
 
 
@@ -2359,9 +2884,9 @@ PUB_HOSTED_URL = "https://pub.dev"
 SCHEMA["deps"].keys["pub"] = Key(
     "table",
     None,
-    "Dart packages of the Flutter app on the deps branch (off when `lock` is empty).",
+    "Dart packages of the Flutter apps on the deps branch (off when `lock` is empty).",
     {
-        "lock": Key("str", "", "The app's pubspec.lock, relative to the repository."),
+        "lock": Key("str or strs", "", "The app's pubspec.lock, relative to the repository, or a list of them: the branch carries the packages of all of them."),
         "drop": Key("strs", PUB_DROP, "Directories at a package's top that are left out."),
         "require": Key("strs", [], "Packages that must be in the pub cache whatever pub resolves (for example a desktop build's tray and window packages)."),
         "git": Key("str", "checkout", "`checkout`: the lock's package folders of pub/git/REPO-REV/ (without .git) are on the branch; `record`: git packages are only listed in manifest.json."),
@@ -2517,35 +3042,42 @@ def default_pub_cache(environ: dict[str, str] | os._Environ) -> Path:
     return Path.home() / ".pub-cache"
 
 
-def pubspec_lock_of(ctx: Ctx) -> Path | None:
-    chosen = getattr(ctx, "pubspec_lock", None)
-    if chosen:
-        return Path(chosen)
-    return ctx.root / ctx.cfg.deps.pub.lock if ctx.cfg.deps.pub.lock else None
+def pubspec_locks_of(ctx: Ctx) -> list[Path]:
+    """The apps' pubspec.lock files: every --pubspec-lock, else each path of `[deps.pub] lock`."""
+    if ctx.pubspec_locks:
+        return list(ctx.pubspec_locks)
+    lock = ctx.cfg.deps.pub.lock
+    return list(dict.fromkeys(ctx.root / path for path in ([lock] if isinstance(lock, str) else lock) if path))
 
 
-def pub_packages(ctx: Ctx) -> list[Package]:
-    """The packages the deps branch carries: those of `[deps.pub] lock` and of `[flutter] tools_lock`, once each.
+def lock_name(ctx: Ctx, path: Path, among: list[Path]) -> str:
+    """How a message names a lock: the file's name, or its place in the repository when there are several."""
+    if len(among) < 2:
+        return path.name
+    return path.relative_to(ctx.root).as_posix() if path.is_relative_to(ctx.root) else str(path)
 
-    The tools lock is Flutter's own tool: the offline SDK install reads its packages from the branch.
+
+def pub_locked(ctx: Ctx) -> list[tuple[Package, Path]]:
+    """The packages the deps branch carries, once each, with the first lock that names each.
+
+    Those of every `[deps.pub] lock` and of `[flutter] tools_lock` (Flutter's own tool, whose packages the offline
+    SDK install reads from the branch). Two versions of one package are two packages.
     """
-    packages: list[Package] = []
-    seen: set[tuple[str, str, str]] = set()
-    paths = [pubspec_lock_of(ctx)]
+    paths = pubspec_locks_of(ctx)
+    for path in paths:
+        if not path.is_file():
+            raise Problem(f"{'--pubspec-lock' if ctx.pubspec_locks else '[deps.pub] lock'}: {path} is not a file")
     given = ctx.cfg.flutter.tools_lock
     if given:
         tools = ctx.root / given
         if not tools.is_file():
             raise Problem(f"[flutter] tools_lock: {given} is not a file")
         paths.append(tools)
+    found: dict[tuple[str, str, str, str], tuple[Package, Path]] = {}
     for path in paths:
-        if path is None:
-            continue
         for p in parse_pubspec_lock(path.read_text(encoding="utf-8")):
-            if (p.source, p.key, p.path) not in seen:
-                seen.add((p.source, p.key, p.path))
-                packages.append(p)
-    return packages
+            found.setdefault((p.source, p.host if p.source == "hosted" else "", p.key, p.path), (p, path))
+    return list(found.values())
 
 
 def cdn_files(ctx: Ctx) -> list[dict]:
@@ -2602,10 +3134,9 @@ def pub_folder(path: str) -> str:
 
 def sync_pub(ctx: Ctx, deps_dir: Path, args: Any) -> tuple[list[str], dict]:
     cfg = ctx.cfg.deps.pub
-    lock_path = pubspec_lock_of(ctx)
-    if lock_path is None and not ctx.cfg.flutter.tools_lock:
+    if not pubspec_locks_of(ctx) and not ctx.cfg.flutter.tools_lock:
         return [], {}
-    packages = [p for p in pub_packages(ctx) if p.source in ("hosted", "git")]
+    packages = [p for p, _ in pub_locked(ctx) if p.source in ("hosted", "git")]
     chosen = getattr(args, "pub_cache", None)
     cache = Path(chosen) if chosen else Path(cfg.cache) if cfg.cache else default_pub_cache(os.environ)
     allow = Allow(ctx.cfg.deps.allow)
@@ -2734,17 +3265,17 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
     the locked revision (`checkout`), or only listed in the manifest (`record`).
     """
     cfg = ctx.cfg.deps.pub
-    lock_path = pubspec_lock_of(ctx)
-    if lock_path is None and not ctx.cfg.flutter.tools_lock:
+    paths = pubspec_locks_of(ctx)
+    if not paths and not ctx.cfg.flutter.tools_lock:
         return [], []
     found: list[str] = []
-    packages = pub_packages(ctx)
-    lock_name = lock_path.name if lock_path else Path(ctx.cfg.flutter.tools_lock).name
+    packages = pub_locked(ctx)
+    every = ", ".join(lock_name(ctx, p, paths) for p in paths) or Path(ctx.cfg.flutter.tools_lock).name
     if not packages:
-        found.append(f"{lock_name} names no package")
+        found.append(f"{every} names no package")
     manifest = json.loads(view.read(MANIFEST) or b"{}") if cfg.git == "record" else {}
     recorded = {(g.get("package"), g.get("ref")) for g in manifest.get("pub", {}).get("gitDependencies", [])}
-    for package in packages:
+    for package, named_in in packages:
         if package.source == "hosted":
             where = f"pub/hosted/{package.host}/{package.key}"
             have = view.exists(where)
@@ -2758,9 +3289,9 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
         else:
             continue
         if not have:
-            found.append(f"{lock_name} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
-    hosted_names = {p.name for p in packages if p.source == "hosted"}
-    found += [f"required package {name} is not in {lock_name}" for name in cfg.require if name not in hosted_names]
+            found.append(f"{lock_name(ctx, named_in, paths)} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
+    hosted_names = {p.name for p, _ in packages if p.source == "hosted"}
+    found += [f"required package {name} is not in {every}" for name in cfg.require if name not in hosted_names]
     return found, []
 
 
@@ -3139,7 +3670,7 @@ def seed_bare(cache: Path, package: Package) -> None:
 
 
 def offline_plan(
-    ctx: Ctx, deps: Path | None, user_cache: Path, cargo_lock: Path | None, pubspec_lock: Path | None, cargo_out: Path | None = None,
+    ctx: Ctx, deps: Path | None, user_cache: Path, cargo_lock: Path | None, pubspec_locks: list[Path], cargo_out: Path | None = None,
     vendor: Vendor | None = None,
 ) -> dict:
     """{cache, reason, cargo_home}: the seeded pub cache and cargo home, or why a build must go online.
@@ -3152,33 +3683,44 @@ def offline_plan(
         return plan
     cfg = ctx.cfg.deps.pub
     target = ctx.root / ctx.cfg.offline.cache_dir
-    if pubspec_lock is not None and pubspec_lock.is_file():
-        wanted = [p for p in parse_pubspec_lock(pubspec_lock.read_text(encoding="utf-8")) if p.source in ("hosted", "git")]
-        hosted = [p for p in wanted if p.source == "hosted"]
-        git = [p for p in wanted if p.source == "git"]
+    locks = [path for path in pubspec_locks if path.is_file()]
+    if locks and len(locks) < len(pubspec_locks):
+        gone = [lock_name(ctx, path, pubspec_locks) for path in pubspec_locks if path not in locks]
+        plan["reason"] = f"no such pubspec.lock: {', '.join(gone)}"
+        return plan
+    # Every lock's own entries, so that each lock's hashes are held to the branch's.
+    wanted = [(p, path) for path in locks for p in parse_pubspec_lock(path.read_text(encoding="utf-8")) if p.source in ("hosted", "git")]
+    hosted = [p for p, _ in wanted if p.source == "hosted"]
+    git = [p for p, _ in wanted if p.source == "git"]
+    if locks:
         if any(p.url != PUB_HOSTED_URL for p in hosted):
             plan["reason"] = "a hosted package comes from a host other than pub.dev"
             return plan
-        absent = [p.key for p in hosted if not (deps / "pub" / "hosted" / p.host / p.key).is_dir()]
+        absent = list(dict.fromkeys(p.key for p in hosted if not (deps / "pub" / "hosted" / p.host / p.key).is_dir()))
         if absent:
             plan["reason"] = f"the deps branch lacks hosted packages: {', '.join(absent[:5])}"
             return plan
-        differs = []
-        for p in hosted:
+        differs: dict[str, str] = {}
+        for p, path in wanted:
             recorded = deps / "pub" / "hosted-hashes" / p.host / f"{p.key}.sha256"
-            if recorded.is_file() and recorded.read_text(encoding="utf-8").strip() != p.sha256:
-                differs.append(p.key)
+            if p.source == "hosted" and recorded.is_file() and recorded.read_text(encoding="utf-8").strip() != p.sha256:
+                differs.setdefault(p.key, lock_name(ctx, path, locks))
         if differs:
-            plan["reason"] = f"the deps branch's package hashes differ from {pubspec_lock.name}: {', '.join(sorted(differs)[:5])}"
+            names = ", ".join(dict.fromkeys(differs.values()))
+            plan["reason"] = f"the deps branch's package hashes differ from {names}: {', '.join(sorted(differs)[:5])}"
             return plan
         if cfg.git == "record":
             missing = [p for p in git if not (user_cache / "git" / p.key).is_dir()]
             if missing:
-                listing = ", ".join(f"{p.name} {p.resolved_ref[:12]}" for p in missing)
+                listing = ", ".join(dict.fromkeys(f"{p.name} {p.resolved_ref[:12]}" for p in missing))
                 plan["reason"] = f"git dependencies are not in the pub cache {user_cache}: {listing}"
                 return plan
         else:
-            absent_git = [p.key for p in git if not (deps / "pub" / "git" / p.key).is_dir()]
+            absent_git = list(dict.fromkeys(
+                p.key if pub_folder(p.path) == "." else f"{p.key}/{pub_folder(p.path)}"
+                for p in git
+                if not (deps / "pub" / "git" / p.key / pub_folder(p.path) / "pubspec.yaml").is_file()
+            ))  # fmt: skip
             if absent_git:
                 plan["reason"] = f"the deps branch lacks git checkouts: {', '.join(absent_git[:5])}"
                 return plan
@@ -3190,7 +3732,7 @@ def offline_plan(
             plan["reason"] = f"the deps branch's {vendor.folder}/ does not cover {cargo_lock.name if cargo_lock else vendor.lock or vendor.item}: {problem}"
             return plan
         plan["cargo_home"] = info["cargo_home"]
-    if pubspec_lock is not None and pubspec_lock.is_file():
+    if locks:
         for p in hosted:
             seed(deps / "pub" / "hosted" / p.host / p.key, target / "hosted" / p.host / p.key)
             seed(deps / "pub" / "hosted" / p.host / ".cache" / f"{p.name}-versions.json", target / "hosted" / p.host / ".cache" / f"{p.name}-versions.json")
@@ -3199,6 +3741,10 @@ def offline_plan(
             if cfg.git == "checkout":
                 destination = target / "git" / p.key
                 seed(deps / "pub" / "git" / p.key, destination)
+                # A checkout seeded before the lock that names this folder was there lacks it.
+                folder = pub_folder(p.path)
+                if not (destination / folder / "pubspec.yaml").is_file():
+                    shutil.copytree(deps / "pub" / "git" / p.key / folder, destination / folder, dirs_exist_ok=True)
                 # Pub takes a git package from its checkout once the checkout has .git/pub-packages and its
                 # bare repository resolves the revision; git cannot carry a .git path, so the branch has neither.
                 (destination / ".git").mkdir(exist_ok=True)
@@ -3216,7 +3762,7 @@ def make_plan(ctx: Ctx, args: argparse.Namespace) -> dict:
     vendor = chosen_vendors(ctx, args, False)[0]
     override = lock_overrides(ctx, args).get(vendor.folder)
     cargo_lock = override or (ctx.root / vendor.lock if vendor.lock else None)
-    ctx.pubspec_lock = args.pubspec_lock
+    ctx.pubspec_locks = list(args.pubspec_lock or [])
     try:
         deps = find_deps(ctx, args.deps)
     except Problem as problem:
@@ -3224,7 +3770,7 @@ def make_plan(ctx: Ctx, args: argparse.Namespace) -> dict:
         reason = str(problem)
     chosen = args.pub_cache
     user_cache = Path(chosen) if chosen else Path(ctx.cfg.deps.pub.cache) if ctx.cfg.deps.pub.cache else default_pub_cache(os.environ)
-    plan = offline_plan(ctx, deps, user_cache, cargo_lock, pubspec_lock_of(ctx), args.out, vendor)
+    plan = offline_plan(ctx, deps, user_cache, cargo_lock, pubspec_locks_of(ctx), args.out, vendor)
     if deps is None:
         plan["reason"] = reason
     return plan
@@ -3321,7 +3867,7 @@ def add_offline(sub: argparse._SubParsersAction) -> None:
     common.add_argument("--deps", type=Path, metavar="DIR", help="the deps checkout (default: `deps path`)")
     common.add_argument("--vendor", metavar="FOLDER", help="the [[deps.vendor]] folder whose cargo home is written (default: the first)")
     common.add_argument("--cargo-lock", type=Path, metavar="FILE", help="read this Cargo.lock instead of the repository's")
-    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", help="read this pubspec.lock instead of [deps.pub] lock")
+    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", action="append", help="read this pubspec.lock instead of [deps.pub] lock (repeatable)")
     common.add_argument("--pub-cache", type=Path, metavar="DIR", help="the user's pub cache, only read (git packages recorded, not vendored, come from it)")
     common.add_argument("--out", type=Path, metavar="DIR", help="where the cargo home is written (default: a temp directory named for the lock)")
     plan = commands.add_parser("plan", parents=[common], help="seed the pub cache and write the cargo home from the deps checkout, or say why not")
@@ -3447,6 +3993,24 @@ def flutter_tool_stale(root: Path, tool_args: str = "") -> str | None:
     return None
 
 
+def web_sdk_stale(root: Path) -> str | None:
+    """Why bin/cache holds another web SDK than the checkout names, or None.
+
+    A Flutter that patches the web engine names its web SDK in bin/internal/flutter_web_sdk.version, and `flutter
+    precache` copies that into flutter_web_sdk.stamp. A Flutter without the file takes the engine's: nothing to compare.
+    """
+    named = root / "bin" / "internal" / "flutter_web_sdk.version"
+    if not named.is_file():
+        return None
+    wanted = named.read_text(encoding="utf-8").strip()
+    stamp = root / "bin" / "cache" / "flutter_web_sdk.stamp"
+    got = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else None
+    if got == wanted:
+        return None
+    held = "is missing" if got is None else f"says {got}"
+    return f"bin/cache/flutter_web_sdk.stamp {held}, bin/internal/flutter_web_sdk.version says {wanted}"
+
+
 def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
     """What Flutter reports about itself, against what the lock expects of that commit."""
     cfg = ctx.cfg.flutter
@@ -3496,6 +4060,8 @@ def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
     for name, where in precache_missing(root, platforms, host_platform().split("-", 1)[1]).items():
         if name != "engine.stamp":
             found.append(f"flutter has no {name} files: {where} is missing; run flutter precache --{name}")
+    if "web" in platforms and (why := web_sdk_stale(root)):
+        found.append(f"flutter's web SDK is not the one this Flutter names: {why}; run `flutter precache --web` there, which downloads that one")
     if found:
         raise Problem("\n".join(found))
     print(f"ok: Flutter {want(cfg.version_item)}, engine {want(cfg.engine_item)[:12]}, Dart {want(cfg.dart_item)}")
